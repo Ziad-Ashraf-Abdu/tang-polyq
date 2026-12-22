@@ -15,6 +15,7 @@ cells-own [
 ]
 
 globals [
+  engine-ready?
   sim-time-s
   sim-time-h
   is-unstable?
@@ -41,6 +42,7 @@ globals [
 
 to setup
   clear-all
+  set engine-ready? false
   set sim-time-s 0
   set sim-time-h 0
   set is-unstable? false
@@ -105,6 +107,7 @@ to setup
     "rec = RunRecorder(scenario=scen_key, solver=solver_mode, dt_s=float(dt_val), steps_per_tick=int(steps_val), n_cells=int(n_cells_val), seed=int(seed_val), mass_action_dimer=bool(use_ma_dimer), custom_sliders=bool(custom_override), params=effective_params(p_start, p_after, bool(custom_override), sl))"
   )
 
+  set engine-ready? true
   setup-visual-world
   sync-from-python
   update-visuals
@@ -113,9 +116,15 @@ to setup
 end
 
 to setup-visual-world
+  ask cells [ die ]
+  ask oligomers [ die ]
+  ask inclusions [ die ]
+  ask proteasomes [ die ]
+  ask ros-particles [ die ]
+
   ifelse solver-type = "Tau-Leap (Ensemble)" [
     ask patches [ set pcolor black ]
-    let n-c n-ensemble-cells
+    let n-c py:runresult "int(Y_mc.shape[1])"
     let cols ceiling sqrt n-c
     let spacing (world-width - 4) / cols
     let i 0
@@ -152,8 +161,13 @@ to setup-visual-world
 end
 
 to go
-  if sim-time-h >= 48.0 or is-unstable? [
-    if not final-saved? [ auto-save-run ]
+  ;; Auto-initialize if Go / Pause is clicked before Setup or after recompiling
+  if engine-ready? != true [
+    setup
+  ]
+
+  if (sim-time-h >= 48.0) or (is-unstable? = true) [
+    if final-saved? != true [ auto-save-run ]
     stop
   ]
 
@@ -173,15 +187,15 @@ to go
     "for _ in range(n_sub):"
     "    if t_curr >= 48.0 * 3600.0 - 1e-9: break"
     "    dt_step = min(dt_s, 48.0 * 3600.0 - t_curr)"
-    "    t_sw = scen.switch_time"
-    "    if t_sw is not None and t_curr < t_sw < t_curr + dt_step:"
+    "    t_sw = scen.switch_time if scen.switch_time is not None else (24.0 * 3600.0 if custom_override else None)"
+    "    if t_sw is not None and t_curr < t_sw - 1e-9 < t_curr + dt_step:"
     "        dt_step = t_sw - t_curr"
-    "    p = scen.get_params_at(model, t_curr)"
+    "    p = scen.get_params_at(model, t_curr + 1e-9)"
     "    if custom_override:"
     "        p['kp38act'] = float(slider_kp38act)"
     "        p['kgenROSp38'] = float(slider_kgenROSp38)"
     "        p['kaggMisP'] = float(slider_kaggMisP)"
-    "        if t_curr >= 24.0 * 3600.0:"
+    "        if t_curr >= 24.0 * 3600.0 - 1e-9:"
     "            p['kproteff'] = float(slider_kproteff)"
     "    if solver_mode == 'Euler (ODE)':"
     "        dy = model.rhs(t_curr, y_ode, p)"
@@ -210,7 +224,9 @@ to go
   )
 
   set is-unstable? py:runresult "bool(unstable_flag)"
-  if is-unstable? [
+  if is-unstable? = true [
+    set sim-time-s py:runresult "float(t_curr)"
+    set sim-time-h (sim-time-s / 3600.0)
     set status-msg (word "UNSTABLE BLOWUP at t = " precision sim-time-h 2 "h (dt = " step-size-dt "s > dt_max)")
     ask patches with [ pcolor != black ] [ set pcolor red - 3 ]
     auto-save-run
@@ -220,7 +236,7 @@ to go
   sync-from-python
   update-visuals
   tick
-  if sim-time-h >= 48.0 and not final-saved? [ auto-save-run ]
+  if (sim-time-h >= 48.0) and (final-saved? != true) [ auto-save-run ]
 end
 
 to sync-from-python
@@ -254,7 +270,13 @@ to sync-from-python
     "    pi_pct = float((1.0 - np.exp(-pi_haz)) * 100.0)"
     "    p38_d_pct = float((1.0 - np.exp(-p38_haz)) * 100.0)"
     "    inc_pct = 100.0 if seq_v >= 1.0 else 0.0"
-    "    p_now = scen.get_params_at(model, t_curr)"
+    "    p_now = scen.get_params_at(model, t_curr + 1e-9)"
+    "    if custom_override:"
+    "        p_now['kp38act'] = float(slider_kp38act)"
+    "        p_now['kgenROSp38'] = float(slider_kgenROSp38)"
+    "        p_now['kaggMisP'] = float(slider_kaggMisP)"
+    "        if t_curr >= 24.0 * 3600.0 - 1e-9:"
+    "            p_now['kproteff'] = float(slider_kproteff)"
     "    J = compute_jacobian(model, y_ode, p_now)"
     "    lmax = float(np.max(np.abs(np.linalg.eigvals(J))))"
     "    dt_lim = float(2.0 / lmax) if lmax > 0 else 999.0"
@@ -286,6 +308,7 @@ end
 
 to update-visuals
   ifelse solver-type = "Tau-Leap (Ensemble)" [
+    if not any? cells [ setup-visual-world ]
     let dead-list py:runresult "dead_arr.tolist()"
     let inc-list py:runresult "inc_arr.tolist()"
     let pi-list py:runresult "pi_d_arr.tolist()"
@@ -309,7 +332,9 @@ to update-visuals
       ]
     ]
   ] [
-    let target-inc min list 80 round (curr-seq-agg / 250)
+    if any? cells [ setup-visual-world ]
+
+    let target-inc max list 0 (min list 80 round (curr-seq-agg / 250))
     let diff-inc (target-inc - count inclusions)
     if diff-inc > 0 [
       create-inclusions diff-inc [
@@ -321,7 +346,7 @@ to update-visuals
     ]
     if diff-inc < 0 [ ask n-of (- diff-inc) inclusions [ die ] ]
 
-    let target-olig min list 100 round ((curr-polyq-olig + curr-misp-olig) / 30)
+    let target-olig max list 0 (min list 100 round ((curr-polyq-olig + curr-misp-olig) / 30))
     let diff-olig (target-olig - count oligomers)
     if diff-olig > 0 [
       create-oligomers diff-olig [
@@ -333,7 +358,7 @@ to update-visuals
     ]
     if diff-olig < 0 [ ask n-of (- diff-olig) oligomers [ die ] ]
 
-    let target-prot min list 60 round (curr-free-prot / 10)
+    let target-prot max list 0 (min list 60 round (curr-free-prot / 10))
     let diff-prot (target-prot - count proteasomes)
     if diff-prot > 0 [
       create-proteasomes diff-prot [
@@ -345,7 +370,7 @@ to update-visuals
     ]
     if diff-prot < 0 [ ask n-of (- diff-prot) proteasomes [ die ] ]
 
-    let target-ros min list 120 round (curr-ros / 4)
+    let target-ros max list 0 (min list 120 round (curr-ros / 4))
     let diff-ros (target-ros - count ros-particles)
     if diff-ros > 0 [
       create-ros-particles diff-ros [
@@ -362,11 +387,17 @@ to update-visuals
     ask proteasomes [ rt random 40 - 20 fd 0.1 ]
   ]
 end
+
 ;; ---------------------------------------------------------------------------
 ;; Data export. The work is done in src/tang_polyq/netlogo_export.py; files go to
 ;; outputs/NetLogo_Runs/data (CSV + JSON) and outputs/NetLogo_Runs/figures (PNG).
 ;; ---------------------------------------------------------------------------
 to save-run-data [ run-status ]
+  if engine-ready? != true [
+    set last-save-msg "Nothing to save: press Setup and Go first"
+    print last-save-msg
+    stop
+  ]
   py:set "save_status" run-status
   py:run "save_msg = save_run(rec, save_status) if 'rec' in globals() else 'Nothing to save: press Setup and Go first'"
   set last-save-msg py:runresult "save_msg"
@@ -374,7 +405,7 @@ to save-run-data [ run-status ]
 end
 
 to auto-save-run
-  save-run-data (ifelse-value is-unstable? [ "unstable" ] [ "finished" ])
+  save-run-data (ifelse-value (is-unstable? = true) [ "unstable" ] [ "finished" ])
   set final-saved? true
 end
 
